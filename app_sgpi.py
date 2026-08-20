@@ -41,7 +41,7 @@ def inicializar_banco():
             VALUES ('Administrador Geral', 'admin@inovaagro.ufpel.edu.br', 'admin123', 'Admin', 1)
         ''')
     
-    # 2. Tabela Principal de Projetos (Módulo 1)
+    # 2. Tabela Principal de Projetos (Módulo 1) com vinculos de RT e GP
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS projetos_pi (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -51,10 +51,22 @@ def inicializar_banco():
             escopo_tecnologico TEXT,
             valor_estimado_ex_ante REAL,
             data_acordo TEXT NOT NULL,
-            status TEXT DEFAULT 'Em Prospecção/Acordo'
+            status TEXT DEFAULT 'Em Prospecção/Acordo',
+            responsavel_tecnico_id INTEGER,
+            gerente_projeto_id INTEGER,
+            FOREIGN KEY (responsavel_tecnico_id) REFERENCES usuarios (id),
+            FOREIGN KEY (gerente_projeto_id) REFERENCES usuarios (id)
         )
     ''')
     
+    # Migração para bancos já existentes
+    cursor.execute("PRAGMA table_info(projetos_pi)")
+    colunas = [c[1] for c in cursor.fetchall()]
+    if "responsavel_tecnico_id" not in colunas:
+        cursor.execute("ALTER TABLE projetos_pi ADD COLUMN responsavel_tecnico_id INTEGER")
+    if "gerente_projeto_id" not in colunas:
+        cursor.execute("ALTER TABLE projetos_pi ADD COLUMN gerente_projeto_id INTEGER")
+
     # 3. Tabela de Viabilidade e Valoração Ex Post (Módulo 2)
     cursor.execute('''
         CREATE TABLE IF NOT EXISTS viabilidade_ex_post (
@@ -133,8 +145,61 @@ def inicializar_banco():
 inicializar_banco()
 
 # ==========================================
-# 2. GERAÇÃO DE RELATÓRIO EXCEL (.XLSX)
+# 2. FUNÇÕES AUXILIARES DE NAVEGAÇÃO E FILTROS
 # ==========================================
+
+def obter_usuarios_por_perfil(perfil_nome):
+    """Retorna dicionario de usuarios filtrados pelo perfil."""
+    conn = sqlite3.connect("sgpi_inova_agro.db")
+    cursor = conn.cursor()
+    cursor.execute("SELECT id, nome, email FROM usuarios WHERE perfil = ?", (perfil_nome,))
+    usrs = cursor.fetchall()
+    conn.close()
+    return {f"{u[1]} ({u[2]})": u[0] for u in usrs}
+
+def obter_projetos_visiveis(user_id, perfil, filtro_rt_id=None, filtro_gp_id=None):
+    """Recupera os projetos do banco respeitando as regras de perfil e filtros ativos."""
+    conn = sqlite3.connect("sgpi_inova_agro.db")
+    cursor = conn.cursor()
+    
+    query = '''
+        SELECT p.id, p.codigo_projeto, p.nome_projeto, p.empresa_parceira, 
+               p.escopo_tecnologico, p.valor_estimado_ex_ante, p.status,
+               u_rt.nome AS nome_rt, u_gp.nome AS nome_gp
+        FROM projetos_pi p
+        LEFT JOIN usuarios u_rt ON p.responsavel_tecnico_id = u_rt.id
+        LEFT JOIN usuarios u_gp ON p.gerente_projeto_id = u_gp.id
+        WHERE 1=1
+    '''
+    params = []
+    
+    # Regra 1: Responsavel Tecnico ve apenas seus projetos
+    if perfil == "Responsável Técnico":
+        query += " AND p.responsavel_tecnico_id = ?"
+        params.append(user_id)
+        
+    # Regra 2: Gerente de Projeto ve apenas projetos designados a ele
+    elif perfil == "Gerente do Projeto":
+        query += " AND p.gerente_projeto_id = ?"
+        params.append(user_id)
+        if filtro_rt_id:
+            query += " AND p.responsavel_tecnico_id = ?"
+            params.append(filtro_rt_id)
+            
+    # Regra 3: Gestor de PI e Admin veem todos os projetos com filtros
+    elif perfil in ["Gestor de PI", "Admin"]:
+        if filtro_rt_id:
+            query += " AND p.responsavel_tecnico_id = ?"
+            params.append(filtro_rt_id)
+        if filtro_gp_id:
+            query += " AND p.gerente_projeto_id = ?"
+            params.append(filtro_gp_id)
+            
+    query += " ORDER BY p.id DESC"
+    cursor.execute(query, params)
+    projetos = cursor.fetchall()
+    conn.close()
+    return projetos
 
 def gerar_excel_gerencial():
     """Gera uma planilha do Excel formatada com o histórico de todos os projetos."""
@@ -143,9 +208,9 @@ def gerar_excel_gerencial():
     ws.title = "Relatório Gerencial - PI"
     
     headers = [
-        "Código", "Título da Tecnologia", "Empresa Parceira", "Status", 
-        "Valoração Ex Ante (R$)", "Ativo Desenvolvido", "Valoração Ex Post (R$)", 
-        "Contrato de Transferência", "Royalties (%)", "Upfront (R$)"
+        "Código", "Título da Tecnologia", "Resp. Técnico", "Gerente do Projeto", 
+        "Empresa Parceira", "Status", "Valoração Ex Ante (R$)", "Ativo Desenvolvido", 
+        "Valoração Ex Post (R$)", "Contrato", "Royalties (%)", "Upfront (R$)"
     ]
     ws.append(headers)
     
@@ -168,10 +233,13 @@ def gerar_excel_gerencial():
     cursor = conn.cursor()
     cursor.execute('''
         SELECT 
-            p.codigo_projeto, p.nome_projeto, COALESCE(p.empresa_parceira, 'N/A'), p.status,
-            COALESCE(p.valor_estimado_ex_ante, 0.0), COALESCE(v.tipo_ativo, 'N/A'), COALESCE(v.valor_ex_post, 0.0),
-            COALESCE(c.modalidade_contrato, 'Sem Contrato'), COALESCE(c.percentual_royalties, 0.0), COALESCE(c.valor_upfront, 0.0)
+            p.codigo_projeto, p.nome_projeto, COALESCE(u_rt.nome, 'N/A'), COALESCE(u_gp.nome, 'N/A'),
+            COALESCE(p.empresa_parceira, 'N/A'), p.status, COALESCE(p.valor_estimado_ex_ante, 0.0),
+            COALESCE(v.tipo_ativo, 'N/A'), COALESCE(v.valor_ex_post, 0.0), COALESCE(c.modalidade_contrato, 'Sem Contrato'),
+            COALESCE(c.percentual_royalties, 0.0), COALESCE(c.valor_upfront, 0.0)
         FROM projetos_pi p
+        LEFT JOIN usuarios u_rt ON p.responsavel_tecnico_id = u_rt.id
+        LEFT JOIN usuarios u_gp ON p.gerente_projeto_id = u_gp.id
         LEFT JOIN viabilidade_ex_post v ON p.id = v.projeto_id
         LEFT JOIN contratos_transferencia c ON p.id = c.projeto_id
         ORDER BY p.id DESC
@@ -184,7 +252,7 @@ def gerar_excel_gerencial():
         for col_num in range(1, len(headers) + 1):
             cell = ws.cell(row=row_num, column=col_num)
             cell.border = borda_fina
-            if col_num in [1, 4, 6, 8]:
+            if col_num in [1, 6, 8, 10]:
                 cell.alignment = alinhar_centro
 
     for col in ws.columns:
@@ -203,7 +271,6 @@ def gerar_excel_gerencial():
 
 st.set_page_config(page_title="SGPI - Unidade Inova Agro UFPel", layout="wide")
 
-# Estilização CSS com ajuste de margem para evitar corte do logotipo
 st.markdown("""
     <style>
     .block-container {
@@ -234,7 +301,7 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# Exibição do Cabeçalho e Logotipo
+# Cabeçalho
 col_logo, col_titulo = st.columns([1, 3])
 
 with col_logo:
@@ -246,7 +313,7 @@ with col_logo:
         except Exception:
             st.warning("Erro ao carregar o logotipo.")
     else:
-        st.info("💡 Salve a imagem 'Logo Padrão sozinha.jpg' na mesma pasta do script.")
+        st.info("💡 Salve a imagem 'Logo Padrão sozinha.jpg' na pasta do script.")
 
 with col_titulo:
     st.markdown("<h1 class='main-title'>SGPI - Gestão de Propriedade Intelectual</h1>", unsafe_allow_html=True)
@@ -368,7 +435,6 @@ elif st.session_state["logado"]:
     # ------------------------------------------
     if st.session_state["perfil"] == "Admin":
         st.header("⚙️ Painel do Administrador do Sistema")
-        
         aba_adm1, aba_adm2 = st.tabs(["👥 Gerenciar Usuários", "⚠️ Reinicializar Banco"])
         
         with aba_adm1:
@@ -420,7 +486,7 @@ elif st.session_state["logado"]:
                     st.warning("Marque a caixa de confirmação para prosseguir.")
 
     # ------------------------------------------
-    # MÓDULOS DE OPERAÇÃO
+    # MÓDULOS DE OPERAÇÃO DA UNIDADE INOVA AGRO
     # ------------------------------------------
     else:
         menu = st.sidebar.radio("Selecione o Módulo de Gestão:", [
@@ -431,6 +497,39 @@ elif st.session_state["logado"]:
             "5. Relatórios Gerenciais"
         ])
 
+        # FILTROS DE VISIBILIDADE NO MENU LATERAL
+        st.sidebar.markdown("---")
+        st.sidebar.subheader("🔍 Filtros de Consulta")
+        
+        id_filtro_rt = None
+        id_filtro_gp = None
+        
+        # Filtro por Responsavel Tecnico (Visivel para Gerente do Projeto, Gestor de PI e Admin)
+        if st.session_state["perfil"] in ["Gerente do Projeto", "Gestor de PI", "Admin"]:
+            dict_rts = obter_usuarios_por_perfil("Responsável Técnico")
+            opcoes_rt = ["Todos os Responsáveis Técnicos"] + list(dict_rts.keys())
+            sel_rt = st.sidebar.selectbox("Filtrar por Responsável Técnico:", opcoes_rt)
+            if sel_rt != "Todos os Responsáveis Técnicos":
+                id_filtro_rt = dict_rts[sel_rt]
+
+        # Filtro por Gerente de Projeto (Visivel para Gestor de PI e Admin)
+        if st.session_state["perfil"] in ["Gestor de PI", "Admin"]:
+            dict_gps = obter_usuarios_por_perfil("Gerente do Projeto")
+            opcoes_gp = ["Todos os Gerentes"] + list(dict_gps.keys())
+            sel_gp = st.sidebar.selectbox("Filtrar por Gerente do Projeto:", opcoes_gp)
+            if sel_gp != "Todos os Gerentes":
+                id_filtro_gp = dict_gps[sel_gp]
+
+        # Recupera os projetos filtrados para a sessao do usuario
+        projetos_visiveis = obter_projetos_visiveis(
+            user_id=st.session_state["usuario_id"],
+            perfil=st.session_state["perfil"],
+            filtro_rt_id=id_filtro_rt,
+            filtro_gp_id=id_filtro_gp
+        )
+        
+        dict_projs_visiveis = {f"[{p[1]}] {p[2]}": p[0] for p in projetos_visiveis}
+
         # ------------------------------------------
         # MÓDULO 1: ACORDO DE PARCERIA & EX ANTE
         # ------------------------------------------
@@ -439,43 +538,53 @@ elif st.session_state["logado"]:
             aba1, aba2 = st.tabs(["📝 Formulários do Projeto", "📊 Projetos Cadastrados"])
             
             with aba1:
-                st.subheader(f"Inserção de Dados — Perfil: {st.session_state['perfil']}")
+                st.subheader(f"Gestão do Projeto — Perfil: {st.session_state['perfil']}")
                 
-                conn = sqlite3.connect("sgpi_inova_agro.db")
-                cursor = conn.cursor()
-                cursor.execute("SELECT id, codigo_projeto, nome_projeto FROM projetos_pi")
-                projs = cursor.fetchall()
-                conn.close()
-                
-                dict_p = {f"[{p[1]}] {p[2]}": p[0] for p in projs} if projs else {}
-                
-                with st.expander("➕ Iniciar Novo Projeto (Código e Nome)"):
-                    with st.form("form_novo_proj"):
-                        c_cod = st.text_input("Código do Projeto EMBRAPII/UFPel*")
-                        c_nome = st.text_input("Nome/Título do Projeto*")
-                        if st.form_submit_button("Criar Projeto"):
-                            if c_cod and c_nome:
-                                try:
-                                    conn = sqlite3.connect("sgpi_inova_agro.db")
-                                    cursor = conn.cursor()
-                                    dt_h = datetime.now().strftime("%Y-%m-%d")
-                                    cursor.execute("INSERT INTO projetos_pi (codigo_projeto, nome_projeto, data_acordo) VALUES (?, ?, ?)",
-                                                   (c_cod, c_nome, dt_h))
-                                    conn.commit()
-                                    conn.close()
-                                    st.success("Projeto criado!")
-                                    st.rerun()
-                                except sqlite3.IntegrityError:
-                                    st.error("Código já existente.")
+                # Permissao: Responsavel Tecnico cria o projeto e designa o Gerente
+                if st.session_state["perfil"] in ["Responsável Técnico", "Gestor de PI"]:
+                    dict_gerentes = obter_usuarios_por_perfil("Gerente do Projeto")
+                    
+                    with st.expander("➕ Iniciar Novo Projeto (Código, Nome e Gerente Designado)"):
+                        with st.form("form_novo_proj"):
+                            c_cod = st.text_input("Código do Projeto EMBRAPII/UFPel*")
+                            c_nome = st.text_input("Nome/Título do Projeto*")
+                            
+                            sel_gp_desig = None
+                            if dict_gerentes:
+                                sel_gp_desig = st.selectbox("Designar Gerente de Projeto:", list(dict_gerentes.keys()))
                             else:
-                                st.error("Preencha os campos obrigatórios.")
+                                st.info("Nenhum Gerente de Projeto cadastrado até o momento.")
+                                
+                            if st.form_submit_button("Criar Projeto"):
+                                if c_cod and c_nome:
+                                    try:
+                                        conn = sqlite3.connect("sgpi_inova_agro.db")
+                                        cursor = conn.cursor()
+                                        dt_h = datetime.now().strftime("%Y-%m-%d")
+                                        gp_id_salvar = dict_gerentes[sel_gp_desig] if sel_gp_desig else None
+                                        
+                                        cursor.execute('''
+                                            INSERT INTO projetos_pi (
+                                                codigo_projeto, nome_projeto, data_acordo, 
+                                                responsavel_tecnico_id, gerente_projeto_id
+                                            ) VALUES (?, ?, ?, ?, ?)
+                                        ''', (c_cod, c_nome, dt_h, st.session_state["usuario_id"], gp_id_salvar))
+                                        conn.commit()
+                                        conn.close()
+                                        st.success("✅ Projeto criado e atribuído com sucesso!")
+                                        st.rerun()
+                                    except sqlite3.IntegrityError:
+                                        st.error("Código de projeto já existente.")
+                                else:
+                                    st.error("Preencha os campos obrigatórios (*).")
 
+                # Edicao de Dados Tecnologicos (RT)
                 if st.session_state["perfil"] in ["Responsável Técnico", "Gestor de PI"]:
                     st.markdown("---")
-                    st.markdown("#### 🔬 Inserção de Dados Tecnológicos (Responsável Técnico)")
-                    if dict_p:
-                        sel_p_tec = st.selectbox("Selecione o Projeto para inserir escopo:", list(dict_p.keys()), key="sb_tec")
-                        id_p_tec = dict_p[sel_p_tec]
+                    st.markdown("#### 🔬 Inserção de Dados Tecnológicos")
+                    if dict_projs_visiveis:
+                        sel_p_tec = st.selectbox("Selecione o Projeto:", list(dict_projs_visiveis.keys()), key="sb_tec")
+                        id_p_tec = dict_projs_visiveis[sel_p_tec]
                         with st.form("form_escopo_tec"):
                             escopo_txt = st.text_area("Descrição do Escopo Tecnológico que será desenvolvido:")
                             if st.form_submit_button("Salvar Escopo Tecnológico"):
@@ -487,12 +596,13 @@ elif st.session_state["logado"]:
                                 st.success("Escopo tecnológico atualizado!")
                                 st.rerun()
 
+                # Edicao de Dados Comerciais (GP)
                 if st.session_state["perfil"] in ["Gerente do Projeto", "Gestor de PI"]:
                     st.markdown("---")
                     st.markdown("#### 💼 Inserção de Dados Comerciais (Gerente do Projeto)")
-                    if dict_p:
-                        sel_p_com = st.selectbox("Selecione o Projeto para inserir dados comerciais:", list(dict_p.keys()), key="sb_com")
-                        id_p_com = dict_p[sel_p_com]
+                    if dict_projs_visiveis:
+                        sel_p_com = st.selectbox("Selecione o Projeto:", list(dict_projs_visiveis.keys()), key="sb_com")
+                        id_p_com = dict_projs_visiveis[sel_p_com]
                         with st.form("form_dados_comerciais"):
                             col_c1, col_c2 = st.columns(2)
                             with col_c1:
@@ -510,47 +620,32 @@ elif st.session_state["logado"]:
                                 st.rerun()
 
             with aba2:
-                st.subheader("Projetos Registrados")
-                conn = sqlite3.connect("sgpi_inova_agro.db")
-                cursor = conn.cursor()
-                cursor.execute("SELECT codigo_projeto, nome_projeto, empresa_parceira, valor_estimado_ex_ante, escopo_tecnologico, status FROM projetos_pi ORDER BY id DESC")
-                projs_lista = cursor.fetchall()
-                conn.close()
-                
-                if not projs_lista:
-                    st.info("Nenum projeto cadastrado.")
+                st.subheader("Projetos Acessíveis")
+                if not projetos_visiveis:
+                    st.info("Nenhum projeto encontrado para o seu perfil ou filtro selecionado.")
                 else:
-                    for pl in projs_lista:
-                        with st.expander(f"📌 [{pl[0]}] {pl[1]} — Status: `{pl[5]}`"):
-                            st.write(f"**Empresa Parceira:** {pl[2] if pl[2] else 'Pendente de preenchimento'}")
-                            st.write(f"**Valoração Ex Ante:** R$ {pl[3]:,.2f}" if pl[3] else "**Valoração Ex Ante:** Pendente")
-                            st.write(f"**Escopo Tecnológico:** {pl[4] if pl[4] else 'Pendente de preenchimento'}")
+                    for pl in projetos_visiveis:
+                        with st.expander(f"📌 [{pl[1]}] {pl[2]} — Status: `{pl[6]}`"):
+                            st.write(f"**Responsável Técnico:** {pl[7] if pl[7] else 'Não informado'}")
+                            st.write(f"**Gerente do Projeto:** {pl[8] if pl[8] else 'Aguardando atribuição'}")
+                            st.write(f"**Empresa Parceira:** {pl[3] if pl[3] else 'Pendente'}")
+                            st.write(f"**Valoração Ex Ante:** R$ {pl[5]:,.2f}" if pl[5] else "**Valoração Ex Ante:** Pendente")
+                            st.write(f"**Escopo Tecnológico:** {pl[4] if pl[4] else 'Pendente'}")
 
         # ------------------------------------------
         # MÓDULO 2: VIABILIDADE & VALORAÇÃO EX POST
         # ------------------------------------------
         elif menu == "2. Viabilidade & Valoração Ex Post":
             st.header("🔬 Módulo 2: Análise de Viabilidade de Proteção & Valoração Ex Post")
-            
             aba_v1, aba_v2 = st.tabs(["📝 Registrar Avaliação de Resultado", "📊 Resultados & Análises Realizadas"])
             
-            conn = sqlite3.connect("sgpi_inova_agro.db")
-            cursor = conn.cursor()
-            cursor.execute("SELECT id, codigo_projeto, nome_projeto, valor_estimado_ex_ante FROM projetos_pi")
-            projs_m2 = cursor.fetchall()
-            conn.close()
-            
-            dict_m2 = {f"[{p[1]}] {p[2]}": (p[0], p[3]) for p in projs_m2} if projs_m2 else {}
-            
             with aba_v1:
-                if not dict_m2:
-                    st.info("Cadastre pelo menos um projeto no Módulo 1 antes de realizar a análise do Módulo 2.")
+                if not dict_projs_visiveis:
+                    st.info("Nenhum projeto disponível para o seu perfil ou filtro.")
                 else:
                     st.subheader("Análise do Resultado Tecnológico Gerado")
-                    sel_proj_m2 = st.selectbox("Selecione o Projeto para Análise de Resultado:", list(dict_m2.keys()))
-                    id_proj_m2, val_ex_ante_ref = dict_m2[sel_proj_m2]
-                    
-                    st.write(f"**Valoração Ex Ante de Referência:** R$ {val_ex_ante_ref:,.2f}" if val_ex_ante_ref else "**Valoração Ex Ante:** Não cadastrada no Módulo 1")
+                    sel_proj_m2 = st.selectbox("Selecione o Projeto:", list(dict_projs_visiveis.keys()))
+                    id_proj_m2 = dict_projs_visiveis[sel_proj_m2]
                     
                     with st.form("form_viabilidade"):
                         col_m2_1, col_m2_2 = st.columns(2)
@@ -593,62 +688,58 @@ elif st.session_state["logado"]:
                                 cursor.execute("UPDATE projetos_pi SET status = 'Análise de Viabilidade Concluída' WHERE id = ?", (id_proj_m2,))
                                 conn.commit()
                                 conn.close()
-                                st.success("✅ Avaliação de viabilidade e valoração ex post registradas com sucesso!")
+                                st.success("✅ Avaliação registrada com sucesso!")
                                 st.rerun()
 
             with aba_v2:
                 st.subheader("Resultados e Valorações Ex Post Registradas")
-                conn = sqlite3.connect("sgpi_inova_agro.db")
-                cursor = conn.cursor()
-                cursor.execute('''
-                    SELECT p.codigo_projeto, p.nome_projeto, v.tipo_ativo, v.estrategia_protecao,
-                           p.valor_estimado_ex_ante, v.valor_ex_post, v.parecer_viabilidade, v.data_avaliacao
-                    FROM viabilidade_ex_post v
-                    JOIN projetos_pi p ON v.projeto_id = p.id
-                    ORDER BY v.id DESC
-                ''')
-                res_m2 = cursor.fetchall()
-                conn.close()
-                
-                if not res_m2:
-                    st.info("Nenhuma análise de viabilidade cadastrada até o momento.")
+                if not dict_projs_visiveis:
+                    st.info("Nenhum registro para exibir.")
                 else:
-                    for r in res_m2:
-                        with st.expander(f"🔬 [{r[0]}] {r[1]} — Ativo: `{r[2]}`"):
-                            col_r1, col_r2 = st.columns(2)
-                            with col_r1:
-                                st.write(f"**Estratégia Adotada:** {r[3]}")
-                                st.write(f"**Data da Avaliação:** {r[7]}")
-                            with col_r2:
-                                v_ante = f"R$ {r[4]:,.2f}" if r[4] else "N/A"
-                                v_post = f"R$ {r[5]:,.2f}" if r[5] else "N/A"
-                                st.write(f"**Valoração Ex Ante:** {v_ante}")
-                                st.write(f"**Valoração Ex Post:** {v_post}")
-                            st.write(f"**Parecer do Gestor de PI:** {r[6] if r[6] else 'Sem parecer detalhado'}")
+                    ids_visiveis = list(dict_projs_visiveis.values())
+                    placeholders = ','.join('?' * len(ids_visiveis))
+                    
+                    conn = sqlite3.connect("sgpi_inova_agro.db")
+                    cursor = conn.cursor()
+                    cursor.execute(f'''
+                        SELECT p.codigo_projeto, p.nome_projeto, v.tipo_ativo, v.estrategia_protecao,
+                               p.valor_estimado_ex_ante, v.valor_ex_post, v.parecer_viabilidade, v.data_avaliacao
+                        FROM viabilidade_ex_post v
+                        JOIN projetos_pi p ON v.projeto_id = p.id
+                        WHERE p.id IN ({placeholders})
+                        ORDER BY v.id DESC
+                    ''', ids_visiveis)
+                    res_m2 = cursor.fetchall()
+                    conn.close()
+                    
+                    if not res_m2:
+                        st.info("Nenhuma análise cadastrada para os projetos filtrados.")
+                    else:
+                        for r in res_m2:
+                            with st.expander(f"🔬 [{r[0]}] {r[1]} — Ativo: `{r[2]}`"):
+                                col_r1, col_r2 = st.columns(2)
+                                with col_r1:
+                                    st.write(f"**Estratégia Adotada:** {r[3]}")
+                                    st.write(f"**Data da Avaliação:** {r[7]}")
+                                with col_r2:
+                                    st.write(f"**Valoração Ex Ante:** R$ {r[4]:,.2f}" if r[4] else "**Valoração Ex Ante:** N/A")
+                                    st.write(f"**Valoração Ex Post:** R$ {r[5]:,.2f}" if r[5] else "**Valoração Ex Post:** N/A")
+                                st.write(f"**Parecer:** {r[6] if r[6] else 'Sem parecer detalhado'}")
 
         # ------------------------------------------
         # MÓDULO 3: NEGOCIAÇÃO & TRANSFERÊNCIA
         # ------------------------------------------
         elif menu == "3. Negociação & Transferência":
             st.header("🤝 Módulo 3: Negociação de Acordos, Transferência Tecnológica & Tramitação")
-            
             aba_m3_1, aba_m3_2 = st.tabs(["📜 Instrumento Jurídico & Acordo", "💬 Tramitação & Envio de Documentos"])
             
-            conn = sqlite3.connect("sgpi_inova_agro.db")
-            cursor = conn.cursor()
-            cursor.execute("SELECT id, codigo_projeto, nome_projeto FROM projetos_pi")
-            projs_m3 = cursor.fetchall()
-            conn.close()
-            
-            dict_m3 = {f"[{p[1]}] {p[2]}": p[0] for p in projs_m3} if projs_m3 else {}
-            
             with aba_m3_1:
-                if not dict_m3:
-                    st.info("Nenhum projeto disponível para registro de contrato. Cadastre no Módulo 1.")
+                if not dict_projs_visiveis:
+                    st.info("Nenhum projeto disponível para registro de contrato.")
                 else:
                     st.subheader("Registro do Acordo / Contrato de Transferência Tecnológica")
-                    sel_p_m3 = st.selectbox("Selecione o Projeto para registrar o Acordo:", list(dict_m3.keys()))
-                    id_p_m3 = dict_m3[sel_p_m3]
+                    sel_p_m3 = st.selectbox("Selecione o Projeto:", list(dict_projs_visiveis.keys()))
+                    id_p_m3 = dict_projs_visiveis[sel_p_m3]
                     
                     with st.form("form_contrato_transferencia"):
                         col_m3_a, col_m3_b = st.columns(2)
@@ -690,12 +781,12 @@ elif st.session_state["logado"]:
                             st.rerun()
 
             with aba_m3_2:
-                if not dict_m3:
+                if not dict_projs_visiveis:
                     st.info("Nenhum projeto disponível para tramitação.")
                 else:
                     st.subheader("Painel de Tramitação e Comunicação Interativa")
-                    sel_p_chat = st.selectbox("Selecione o Projeto para Acompanhar:", list(dict_m3.keys()), key="sb_chat")
-                    id_p_chat = dict_m3[sel_p_chat]
+                    sel_p_chat = st.selectbox("Selecione o Projeto:", list(dict_projs_visiveis.keys()), key="sb_chat")
+                    id_p_chat = dict_projs_visiveis[sel_p_chat]
                     
                     st.markdown("#### 📜 Histórico de Comunicações & Documentos")
                     conn = sqlite3.connect("sgpi_inova_agro.db")
@@ -710,7 +801,7 @@ elif st.session_state["logado"]:
                     conn.close()
                     
                     if not mensagens:
-                        st.info("Nenhuma mensagem ou arquivo enviado para este projeto ainda.")
+                        st.info("Nenhuma mensagem registrada neste projeto.")
                     else:
                         for msg in mensagens:
                             st.markdown(f"**[{msg[4]}] {msg[0]} (`{msg[1]}`):**")
@@ -730,7 +821,7 @@ elif st.session_state["logado"]:
                         
                         if st.form_submit_button("Postar na Tramitação"):
                             if not txt_msg and arq_upload is None:
-                                st.error("Digite uma mensagem ou anexe um arquivo para enviar.")
+                                st.error("Digite uma mensagem ou anexe um arquivo.")
                             else:
                                 nome_arq_salvo = None
                                 if arq_upload is not None:
@@ -749,7 +840,7 @@ elif st.session_state["logado"]:
                                 ''', (id_p_chat, st.session_state["usuario_nome"], st.session_state["perfil"], txt_msg, nome_arq_salvo, dt_post))
                                 conn.commit()
                                 conn.close()
-                                st.success("✅ Postagem realizada com sucesso!")
+                                st.success("✅ Postagem realizada!")
                                 st.rerun()
 
         # ------------------------------------------
@@ -757,24 +848,15 @@ elif st.session_state["logado"]:
         # ------------------------------------------
         elif menu == "4. Manutenção INPI & Financeiro":
             st.header("🏛️ Módulo 4: Acompanhamento de Manutenção junto ao INPI & Gestão Financeira")
-            
             aba_m4_1, aba_m4_2 = st.tabs(["🏛️ Manutenção & Prazos INPI", "💰 Royalties & Recebíveis"])
             
-            conn = sqlite3.connect("sgpi_inova_agro.db")
-            cursor = conn.cursor()
-            cursor.execute("SELECT id, codigo_projeto, nome_projeto FROM projetos_pi")
-            projs_m4 = cursor.fetchall()
-            conn.close()
-            
-            dict_m4 = {f"[{p[1]}] {p[2]}": p[0] for p in projs_m4} if projs_m4 else {}
-            
             with aba_m4_1:
-                if not dict_m4:
-                    st.info("Nenhum projeto disponível para lançamento de taxas do INPI.")
+                if not dict_projs_visiveis:
+                    st.info("Nenhum projeto disponível.")
                 else:
                     st.subheader("Lançamento e Controle de Taxas/Anuidades")
-                    sel_p_inpi = st.selectbox("Selecione o Projeto:", list(dict_m4.keys()), key="sb_inpi")
-                    id_p_inpi = dict_m4[sel_p_inpi]
+                    sel_p_inpi = st.selectbox("Selecione o Projeto:", list(dict_projs_visiveis.keys()), key="sb_inpi")
+                    id_p_inpi = dict_projs_visiveis[sel_p_inpi]
                     
                     with st.form("form_taxa_inpi"):
                         col_i1, col_i2 = st.columns(2)
@@ -817,18 +899,18 @@ elif st.session_state["logado"]:
                     conn.close()
                     
                     if not taxas:
-                        st.info("Nenhuma taxa ou anuidade registrada para este projeto.")
+                        st.info("Nenhuma taxa registrada para este projeto.")
                     else:
                         for t in taxas:
                             st.write(f"• **Evento:** {t[0]} | **Vencimento:** `{t[1]}` | **Valor:** R$ {t[2]:,.2f} | **Status:** `{t[3]}` ({t[4]})")
 
             with aba_m4_2:
-                if not dict_m4:
-                    st.info("Nenhum projeto disponível para lançamento de royalties.")
+                if not dict_projs_visiveis:
+                    st.info("Nenhum projeto disponível.")
                 else:
                     st.subheader("Gestão de Recebimento de Royalties e Upfront")
-                    sel_p_fin = st.selectbox("Selecione o Projeto:", list(dict_m4.keys()), key="sb_fin")
-                    id_p_fin = dict_m4[sel_p_fin]
+                    sel_p_fin = st.selectbox("Selecione o Projeto:", list(dict_projs_visiveis.keys()), key="sb_fin")
+                    id_p_fin = dict_projs_visiveis[sel_p_fin]
                     
                     with st.form("form_financeiro_royalties"):
                         col_f1, col_f2 = st.columns(2)
@@ -851,7 +933,7 @@ elif st.session_state["logado"]:
                             ''', (id_p_fin, tipo_receb, str(dt_prev), val_prev, val_rec, st_rec))
                             conn.commit()
                             conn.close()
-                            st.success("✅ Lançamento financeiro salvo com sucesso!")
+                            st.success("✅ Lançamento financeiro salvo!")
                             st.rerun()
 
                     st.markdown("---")
@@ -868,7 +950,7 @@ elif st.session_state["logado"]:
                     conn.close()
                     
                     if not lancamentos:
-                        st.info("Nenhum lançamento de royalties registrado para este projeto.")
+                        st.info("Nenhum lançamento financeiro para este projeto.")
                     else:
                         for l in lancamentos:
                             st.write(f"• **{l[0]}** | Data: `{l[1]}` | Previsto: R$ {l[2]:,.2f} | Recebido: R$ {l[3]:,.2f} | Status: `{l[4]}`")
@@ -901,7 +983,7 @@ elif st.session_state["logado"]:
             
             st.markdown("### 📌 Indicadores Gerais de PI")
             col_k1, col_k2, col_k3 = st.columns(3)
-            col_k1.metric("Total de Projetos", total_proj)
+            col_k1.metric("Total de Projetos Cadastrados", total_proj)
             col_k2.metric("Tecnologias Transferidas", total_contratos)
             col_k3.metric("Royalties Recebidos", f"R$ {sum_royalties:,.2f}")
             
@@ -911,7 +993,7 @@ elif st.session_state["logado"]:
             
             st.markdown("---")
             st.markdown("### 📥 Exportar Relatório Consolidado para Excel")
-            st.markdown("Clique no botão abaixo para baixar a planilha formatada em `.xlsx` com o histórico de todos os projetos e contratos da Unidade Inova Agro.")
+            st.markdown("Clique no botão abaixo para baixar a planilha formatada com o histórico de todos os projetos e atribuidores.")
             
             excel_bytes = gerar_excel_gerencial()
             
